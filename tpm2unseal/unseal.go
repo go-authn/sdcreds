@@ -1,0 +1,175 @@
+// Package tpm2unseal opens the TPM2 key of a systemd credential: it implements
+// sdcreds.TPM2Unsealer on a TPM reached through go-tpm2, in pure Go and without
+// systemd or the systemd-creds binary.
+//
+// What it does, as tpm2_unseal does (tpm2-util.c): recreate the primary key
+// (the legacy storage template, or the persistent SRK a pinned credential
+// names), load the sealed object under it, run a policy session through
+// PolicyPCR over the recorded PCR mask and bank, compare the policy digest the
+// session reached with the one recorded in the credential, and only then
+// unseal, over a salted, parameter-encrypted session.
+//
+// A PCR state that changed since sealing is reported as sdcreds.ErrPCRChanged
+// before the TPM is asked for the secret.
+package tpm2unseal
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/go-authn/sdcreds"
+	"github.com/go-tpm2/common"
+	"github.com/go-tpm2/tpm2"
+)
+
+// Unsealer unseals credentials on the TPM at Device. The TPM is opened for
+// each Unseal and closed after it, so an Unsealer holds nothing between calls
+// and is safe for concurrent use.
+type Unsealer struct {
+	// Device names the TPM: "" for /dev/tpmrm0, a device path, or a TCTI-style
+	// string ("device:/dev/tpmrm0", "swtpm:host=H,port=P"). See Open.
+	Device string
+}
+
+var _ sdcreds.TPM2Unsealer = (*Unsealer)(nil)
+
+// New returns an Unsealer for the TPM at device (see Open).
+func New(device string) *Unsealer { return &Unsealer{Device: device} }
+
+// firstPersistent and lastPersistent bound the persistent handle range, TCG
+// "TPM 2.0 Part 2", TPM_HT_PERSISTENT.
+const (
+	firstPersistent = 0x81000000
+	lastPersistent  = 0x81FFFFFF
+)
+
+// Unseal implements sdcreds.TPM2Unsealer.
+func (u *Unsealer) Unseal(p *sdcreds.TPM2Params) ([]byte, error) {
+	if p == nil {
+		return nil, sdcreds.ErrInvalid
+	}
+	priv, pub, err := splitBlob(p.Blob)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := Open(u.Device)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", sdcreds.ErrTPM2Unavailable, err)
+	}
+	defer tr.Close()
+	return unseal(tpm2.New(tr), p, priv, pub)
+}
+
+// splitBlob reads the sealed object: TPM2B_PRIVATE then TPM2B_PUBLIC. A
+// trailing encrypted seed (an object to import) is refused: systemd's
+// credentials never carry one.
+func splitBlob(blob []byte) (priv, pub []byte, err error) {
+	priv, rest, err := common.UnmarshalTPM2B(blob)
+	if err != nil {
+		return nil, nil, sdcreds.ErrFormat
+	}
+	pub, rest, err = common.UnmarshalTPM2B(rest)
+	if err != nil {
+		return nil, nil, sdcreds.ErrFormat
+	}
+	if len(rest) != 0 {
+		return nil, nil, &sdcreds.UnsupportedModeError{Known: true, Reason: "a sealed object carrying an encrypted seed (import) is not supported"}
+	}
+	return priv, pub, nil
+}
+
+// selection turns a PCR mask into the selection UnsealSalted takes. A zero mask
+// is an empty selection: no PCR policy.
+func selection(p *sdcreds.TPM2Params) []tpm2.PCRSelection {
+	var pcrs []int
+	for i := 0; i < 24; i++ {
+		if p.PCRMask>>uint(i)&1 == 1 {
+			pcrs = append(pcrs, i)
+		}
+	}
+	if len(pcrs) == 0 {
+		return nil
+	}
+	return []tpm2.PCRSelection{{Hash: p.PCRBank, PCRs: pcrs}}
+}
+
+func unseal(t *tpm2.TPM, p *sdcreds.TPM2Params, priv, pub []byte) ([]byte, error) {
+	var (
+		primary       uint32
+		primaryPublic []byte
+		err           error
+	)
+	if p.PinnedSRK != nil {
+		primary, primaryPublic, err = pinnedPrimary(t, p.PinnedSRK)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var h uint32
+		h, primaryPublic, err = t.CreateLegacyStoragePrimary(p.PrimaryAlg)
+		if err != nil {
+			return nil, classify(err)
+		}
+		primary = h
+		defer func() { _ = t.FlushContext(h) }()
+	}
+	secret, err := t.UnsealSalted(primary, primaryPublic, priv, pub, selection(p), p.PolicyHash)
+	if err != nil {
+		return nil, classify(err)
+	}
+	return secret, nil
+}
+
+// pinnedPrimary resolves the persistent SRK a pinned credential names. The
+// serialization is systemd's tpm2_calculate_serialize: handle (u32), TPM2B_NAME,
+// the ESYS resource type 1 (u32), TPM2B_PUBLIC, all big-endian. The TPM's object
+// at that handle must have exactly that Name, so a credential cannot make us
+// load under another key.
+func pinnedPrimary(t *tpm2.TPM, srk []byte) (handle uint32, public []byte, err error) {
+	if len(srk) < 4 {
+		return 0, nil, sdcreds.ErrFormat
+	}
+	handle = binary.BigEndian.Uint32(srk)
+	name, rest, err := common.UnmarshalTPM2B(srk[4:])
+	if err != nil || len(rest) < 4 || binary.BigEndian.Uint32(rest) != 1 {
+		return 0, nil, sdcreds.ErrFormat
+	}
+	spub, rest, err := common.UnmarshalTPM2B(rest[4:])
+	if err != nil || len(rest) != 0 {
+		return 0, nil, sdcreds.ErrFormat
+	}
+	if handle < firstPersistent || handle > lastPersistent {
+		return 0, nil, sdcreds.ErrFormat
+	}
+	wantName, err := tpm2.ObjectName(spub)
+	if err != nil || !bytes.Equal(wantName, name) {
+		return 0, nil, sdcreds.ErrFormat
+	}
+	public, gotName, _, err := t.ReadPublic(handle)
+	if err != nil {
+		return 0, nil, classify(err)
+	}
+	if !bytes.Equal(gotName, name) {
+		return 0, nil, sdcreds.ErrTPM2Key
+	}
+	return handle, public, nil
+}
+
+// rcIntegrity is TPM_RC_INTEGRITY, a format-one code: the object was not
+// created under this primary, so it does not belong to this TPM.
+const rcIntegrity = 0x1F
+
+// classify maps go-tpm2 errors to this package's sentinels. The TPM's own
+// message is kept, never any secret: no error here carries secret bytes.
+func classify(err error) error {
+	if errors.Is(err, tpm2.ErrPolicyMismatch) {
+		return fmt.Errorf("%w (%v)", sdcreds.ErrPCRChanged, err)
+	}
+	var te *tpm2.TPMError
+	if errors.As(err, &te) && te.RC&0x80 != 0 && te.RC&0x3F == rcIntegrity {
+		return fmt.Errorf("%w (%v)", sdcreds.ErrTPM2Key, err)
+	}
+	return err
+}

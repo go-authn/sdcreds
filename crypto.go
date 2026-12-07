@@ -53,7 +53,7 @@ func scopedHashData(s Scope) []byte {
 // deriveKey is sha256_hash_host_and_tpm2_key then, for scoped types,
 // mangle_uid_into_key (cu.c:780-869). An absent host key hashes nothing, so
 // the null key is SHA256("").
-func deriveKey(id KeyID, src HostKeySource, scope *Scope) ([]byte, error) {
+func deriveKey(id KeyID, src HostKeySource, scope *Scope, tpm2Key []byte) ([]byte, error) {
 	h := sha256.New()
 	if id.UsesHostKey() {
 		if src == nil {
@@ -71,6 +71,7 @@ func deriveKey(id KeyID, src HostKeySource, scope *Scope) ([]byte, error) {
 			clear(hk) // the secret itself does not outlive the hash of it
 		}
 	}
+	h.Write(tpm2Key) // after the host key, as sha256_hash_host_and_tpm2_key does
 	k := h.Sum(nil)
 	if id.Scoped() {
 		s, err := scope.resolve()
@@ -138,8 +139,9 @@ func Encrypt(plaintext []byte, o EncryptOptions) ([]byte, error) {
 	switch o.Key {
 	case IDNull, IDHost, IDHostScoped:
 	default:
-		if mode, ok := tpmIDs[o.Key]; ok {
-			return nil, &UnsupportedModeError{ID: o.Key, Known: true, Mode: mode}
+		if m, ok := tpmIDs[o.Key]; ok {
+			return nil, &UnsupportedModeError{ID: o.Key, Known: true, Mode: m.name,
+				Reason: "encrypting for a TPM2 (\"" + m.name + "\") is not supported: seal with systemd-creds, sdcreds only decrypts those"}
 		}
 		return nil, fmt.Errorf("%w: invalid key type %s", ErrInvalid, o.Key)
 	}
@@ -165,7 +167,7 @@ func Encrypt(plaintext []byte, o EncryptOptions) ([]byte, error) {
 	if o.Key == IDNull && o.RefuseNull {
 		return nil, fmt.Errorf("%w: attempted to encrypt with null key, but this is disallowed", ErrNullRefused)
 	}
-	key, err := deriveKey(o.Key, o.HostKey, o.Scope)
+	key, err := deriveKey(o.Key, o.HostKey, o.Scope, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +214,14 @@ func Encrypt(plaintext []byte, o EncryptOptions) ([]byte, error) {
 	return out[:total], nil
 }
 
+// TPM2Unsealer releases the TPM2 secret of a credential. The returned slice is
+// owned by the caller, who wipes it; an implementation must not log it or put
+// it in an error. The root package stays free of any TPM library: see
+// tpm2unseal for the implementation over go-tpm2.
+type TPM2Unsealer interface {
+	Unseal(*TPM2Params) ([]byte, error)
+}
+
 // Metadata is the authenticated metadata of a decrypted credential
 // (metadata_credential_header, cu.c:749-756). Timestamps are microseconds
 // since the epoch, Infinity when absent.
@@ -225,6 +235,10 @@ type Metadata struct {
 type DecryptOptions struct {
 	// HostKey is required for IDHost and IDHostScoped credentials.
 	HostKey HostKeySource
+	// TPM2 releases the secret of a credential sealed with a TPM2 ("tpm2" and
+	// "host+tpm2", scoped and pinned-SRK variants). Nil gives ErrTPM2Unavailable
+	// for such a credential. See the tpm2unseal subpackage.
+	TPM2 TPM2Unsealer
 	// Name is the expected credential name; nil validates nothing, as
 	// systemd-creds --name= does. A non-empty embedded name must equal it.
 	Name *string
@@ -297,7 +311,21 @@ func Decrypt(blob []byte, o DecryptOptions) ([]byte, Metadata, error) {
 	if id.Scoped() {
 		scope = o.Scope
 	}
-	key, err := deriveKey(id, o.HostKey, scope)
+	var tpmKey []byte
+	if h.TPM2 != nil {
+		if o.TPM2 == nil {
+			return nil, md, ErrTPM2Unavailable
+		}
+		tpmKey, err = o.TPM2.Unseal(h.TPM2)
+		defer zero(tpmKey)
+		if err != nil {
+			return nil, md, err
+		}
+		if len(tpmKey) == 0 {
+			return nil, md, fmt.Errorf("%w: the TPM2 returned an empty secret", ErrInvalid)
+		}
+	}
+	key, err := deriveKey(id, o.HostKey, scope, tpmKey)
 	if err != nil {
 		return nil, md, err
 	}

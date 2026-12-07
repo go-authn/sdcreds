@@ -755,12 +755,13 @@ func TestParseRefusals(t *testing.T) {
 func TestParseUnsupportedModes(t *testing.T) {
 	var unsup *sdcreds.UnsupportedModeError
 	tpm := make([]byte, 100)
-	copy(tpm, []byte{0x0c, 0x7c, 0xc0, 0x7b, 0x11, 0x76, 0x45, 0x91, 0x9c, 0x4b, 0x0b, 0xea, 0x08, 0xbc, 0x20, 0xfe})
-	if _, err := sdcreds.Parse(tpm); !errors.As(err, &unsup) || !unsup.Known || !strings.Contains(unsup.Error(), "TPM2") {
-		t.Errorf("tpm2: %v", err)
+	// tpm2+public-key: PolicyAuthorize over a PCR signature, a later phase.
+	copy(tpm, []byte{0xfa, 0xf7, 0xeb, 0x93, 0x41, 0xe3, 0x41, 0x2c, 0xa1, 0xa4, 0x36, 0xf9, 0x5a, 0x29, 0x36, 0x2f})
+	if _, err := sdcreds.Parse(tpm); !errors.As(err, &unsup) || !unsup.Known || !strings.Contains(unsup.Error(), "later phase") {
+		t.Errorf("tpm2+public-key: %v", err)
 	}
 	if _, _, err := sdcreds.Decrypt(tpm, sdcreds.DecryptOptions{}); !errors.As(err, &unsup) {
-		t.Errorf("decrypt tpm2: %v", err)
+		t.Errorf("decrypt tpm2+public-key: %v", err)
 	}
 	unknown := make([]byte, 100)
 	unknown[0] = 0x99

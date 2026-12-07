@@ -316,10 +316,19 @@ func TestUnsupportedModes(t *testing.T) {
 	for _, args := range [][]string{
 		{"encrypt", "--with-key=tpm2"}, {"encrypt", "--with-key=host+tpm2"}, {"encrypt", "--with-key=bogus"},
 		{"encrypt", "-T"}, {"encrypt", "--tpm2-device=auto"}, {"encrypt", "--tpm2-pcrs=7"},
-		{"decrypt", "-T"}, {"decrypt", "--tpm2-device=auto"},
+		{"decrypt", "-T"}, {"decrypt", "--tpm2-pcrs=7"}, {"decrypt", "--tpm2-signature=x"},
+		{"decrypt", "--tpm2-public-key=x"}, {"decrypt", "--tpm2-seal-key-handle=0x81000001"},
 	} {
 		if _, _, err := run(t, "x", args...); !errors.As(err, &unsup) {
 			t.Errorf("%v: %v", args, err)
+		}
+	}
+	// decrypt accepts --tpm2-device: the input is refused as malformed,
+	// never as an unsupported mode.
+	for _, dev := range []string{"auto", "/dev/tpmrm0", "swtpm:host=127.0.0.1,port=1"} {
+		_, _, err := run(t, "x", "decrypt", "--tpm2-device="+dev)
+		if err == nil || errors.As(err, &unsup) {
+			t.Errorf("--tpm2-device=%s: %v", dev, err)
 		}
 	}
 	// A credential for a TPM is reported, not guessed at.
