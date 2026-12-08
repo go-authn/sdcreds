@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-authn/sdcreds"
 	"github.com/go-authn/sdcreds/s6"
+	"github.com/go-authn/sdcreds/tpm2unseal"
 )
 
 // osExit is replaced by the tests.
@@ -103,14 +104,25 @@ func (k *keyFlags) register(cmd *cobra.Command, encrypt bool) {
 	}
 }
 
-func (k *keyFlags) refuseTPM(cmd *cobra.Command) error {
+// refuseTPM refuses the TPM2 options this tool does not act on. decrypt
+// honours --tpm2-device (the credential itself names the PCRs and the key
+// mode); encrypt honours none, so a TPM2 credential is sealed with
+// systemd-creds.
+func (k *keyFlags) refuseTPM(cmd *cobra.Command, decrypt bool) error {
 	if k.tpm {
-		return &sdcreds.UnsupportedModeError{Reason: "the TPM2 modes are not supported yet (--tpm2)"}
+		if decrypt {
+			return &sdcreds.UnsupportedModeError{Reason: "--tpm2 is not needed to decrypt: the credential names its own key mode"}
+		}
+		return &sdcreds.UnsupportedModeError{Reason: "sealing to the TPM2 is not supported: seal with systemd-creds encrypt --with-key=tpm2 (decrypt reads TPM2 credentials)"}
 	}
 	for _, n := range tpmFlags {
-		if cmd.Flags().Changed(n) {
-			return &sdcreds.UnsupportedModeError{Reason: "the TPM2 modes are not supported yet (--" + n + ")"}
+		if !cmd.Flags().Changed(n) || (decrypt && n == "tpm2-device") {
+			continue
 		}
+		if decrypt {
+			return &sdcreds.UnsupportedModeError{Reason: "--" + n + " is not supported (PIN, public-key and pcrlock credentials are a later phase)"}
+		}
+		return &sdcreds.UnsupportedModeError{Reason: "sealing to the TPM2 is not supported: seal with systemd-creds encrypt (--" + n + ")"}
 	}
 	return nil
 }
@@ -228,7 +240,7 @@ func encryptCmd() *cobra.Command {
 		Short: "encrypt a credential",
 		Args:  cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := k.refuseTPM(cmd); err != nil {
+			if err := k.refuseTPM(cmd, false); err != nil {
 				return err
 			}
 			in, out := argOr(args, 0), argOr(args, 1)
@@ -315,7 +327,7 @@ func decryptCmd() *cobra.Command {
 		Args:  cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			hardenProcess()
-			if err := k.refuseTPM(cmd); err != nil {
+			if err := k.refuseTPM(cmd, true); err != nil {
 				return err
 			}
 			if k.allowNull && k.refuseNull {
@@ -342,6 +354,8 @@ func decryptCmd() *cobra.Command {
 			o := sdcreds.DecryptOptions{
 				HostKey: hk, Scope: sc,
 				AllowNull: k.allowNull, RefuseNull: k.refuseNull,
+				// The TPM is opened only if the credential is a TPM2 one.
+				TPM2: tpm2unseal.New(*k.tpmFlagValues["tpm2-device"]),
 			}
 			// No probe of the system admits a null-key credential: it is refused
 			// on every machine unless --allow-null is given.

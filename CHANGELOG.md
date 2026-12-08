@@ -1,0 +1,32 @@
+# Changelog
+
+## v0.5.0 (unreleased)
+
+### Added
+
+* TPM2 decryption: `sdcreds decrypt` and `sdcreds.Decrypt` (with
+  `DecryptOptions.TPM2`) open credentials sealed by `systemd-creds encrypt
+  --with-key=tpm2` and `--with-key=host+tpm2`, scoped and pinned-SRK variants
+  included, in pure Go. New package `tpm2unseal` (`Unsealer`, `Open`) drives the
+  TPM through go-tpm2: primary recreated from the legacy template (or the
+  persistent SRK a pinned credential names), policy session over the recorded
+  PCR mask and bank, policy digest compared with the stored one before `Unseal`,
+  salted parameter-encrypted session, every transient handle flushed.
+* `--tpm2-device` on `decrypt`: `auto`, a `/dev` path, `device:PATH` or
+  `swtpm:host=H,port=P`.
+* Errors: `ErrPCRChanged` (PCR state changed since sealing; re-seal),
+  `ErrTPM2Unavailable`, `ErrTPM2Key`.
+* Interop test against the real `systemd-creds` with swtpm (CI sets
+  `TPM2_REQUIRE_SWTPM=1`, so a missing swtpm fails there), PCR-mismatch
+  refusal included; `FuzzParseTPM2` with a committed corpus.
+
+### Refused (typed `*UnsupportedModeError`, a later phase)
+
+* PIN credentials (`PolicyAuthValue`).
+* `tpm2+public-key` (`PolicyAuthorize`).
+* pcrlock (`PolicyAuthorizeNV`).
+* Sealing to a TPM2: `sdcreds encrypt` refuses it; seal with `systemd-creds`.
+
+### Changed
+
+* The `go` directive is 1.27.1 (go-tpm2 requires it).

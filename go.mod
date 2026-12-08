@@ -1,10 +1,13 @@
 module github.com/go-authn/sdcreds
 
-go 1.25.0
+go 1.27.1
 
 require (
+	github.com/go-tpm2/common v0.3.0
+	github.com/go-tpm2/devtpm v0.4.0
+	github.com/go-tpm2/tpm2 v0.13.0
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.50.0
 )
 
 require (

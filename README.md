@@ -6,8 +6,48 @@ that gives an s6-supervised service the same `$CREDENTIALS_DIRECTORY` that
 `LoadCredentialEncrypted=` gives a systemd unit.
 
 Supported keys: **null**, **host** (`/var/lib/systemd/credential.secret`) and
-**host-scoped** (`--uid`/`--user`). TPM2 and public-key credentials are
-recognised and refused with `*UnsupportedModeError`; nothing is guessed.
+**host-scoped** (`--uid`/`--user`), and, to **decrypt** only, TPM2 (see below).
+TPM2 modes that need a PIN, a public-key policy or pcrlock are refused with
+`*UnsupportedModeError` (the flags are refused by the CLI; a public-key
+credential is recognised by its key id); nothing is guessed. A sealed blob
+carrying an encrypted seed (an imported object, which `systemd-creds encrypt`
+does not produce) is refused with a format error.
+
+## TPM2 credentials
+
+`sdcreds decrypt` opens credentials sealed by `systemd-creds encrypt
+--with-key=tpm2` and `--with-key=host+tpm2`, in pure Go (`CGO_ENABLED=0`),
+with neither systemd nor the `systemd-creds` binary: package `tpm2unseal` drives
+the TPM through [go-tpm2](https://github.com/go-tpm2/tpm2). Sealing a TPM2
+credential stays with `systemd-creds`; `sdcreds encrypt` refuses it.
+
+| Mode (key id)                              | Decrypts |
+|--------------------------------------------|----------|
+| `tpm2`, scoped, PCR policy (any bank/mask) | yes      |
+| `host+tpm2`, scoped                        | yes      |
+| pinned to a persistent SRK (`*-pinned`)    | yes (format checked against the credential's own Name; see the notes) |
+| empty PCR mask (no PCR policy)             | yes      |
+| PIN (`PolicyAuthValue`)                    | refused, later phase |
+| `tpm2+public-key` (`PolicyAuthorize`)      | refused, later phase |
+| pcrlock (`PolicyAuthorizeNV`)              | refused, later phase |
+
+```sh
+sdcreds decrypt db-password.cred -                          # /dev/tpmrm0
+sdcreds decrypt --tpm2-device=swtpm:host=127.0.0.1,port=2321 db-password.cred -
+```
+
+`--tpm2-device` takes `auto` (the default, `/dev/tpmrm0`), a `/dev` path,
+`device:PATH` or `swtpm:host=H,port=P`. Other TCTIs are refused.
+
+* The policy digest the TPM reaches over the recorded PCRs is compared with the
+  one stored in the credential **before** `Unseal`. If a PCR changed since
+  sealing, the error is `ErrPCRChanged` (`PCR state changed since sealing;
+  re-seal`), and the TPM is never asked for the secret.
+* `Unseal` runs over a salted, parameter-encrypted HMAC session, as systemd does;
+  every transient handle is flushed on every path.
+* Every length read from the header is bounded (`FuzzParseTPM2`, corpus
+  committed); no error carries secret bytes.
+* The module's `go` directive is now 1.27.1, because go-tpm2 needs it.
 
 ```sh
 go install github.com/go-authn/sdcreds/cmd/sdcreds@latest
@@ -39,6 +79,13 @@ from the `v262.2` tag in `docker/Dockerfile` (no distribution package).
 * With a fixed IV, `Encrypt` reproduces systemd's bytes exactly.
 * In the container, `systemd-creds decrypt` opens what `Encrypt` wrote, and the
   command line passes the same round trip in both directions.
+* TPM2: `tpm2unseal/interop_test.go` starts a software TPM (swtpm), has the real
+  `systemd-creds encrypt --with-key=tpm2` and `host+tpm2` (plain, scoped, with
+  PCR 7, PCR 0+7 and no PCR) seal through a `swtpm:` TCTI string given as
+  `--tpm2-device=`, and checks that the library returns the exact bytes. It also
+  extends a PCR after sealing and checks the `ErrPCRChanged` refusal. CI runs it
+  with `TPM2_REQUIRE_SWTPM=1`, so a missing swtpm or systemd-creds fails the
+  run instead of skipping.
 
 ```sh
 docker build -t sdcreds-interop docker
@@ -63,7 +110,7 @@ CI sets it, so an absent binary is a failure there.
 
 * A host secret whose machine id does not match is **refused** (`ErrHostKeyMachine`);
   systemd removes it.
-* `--with-key=auto` means `host`: there is no TPM2 here.
+* `--with-key=auto` means `host` on `encrypt`: this tool does not seal to a TPM2.
 * A credential sealed with the null key has no secrecy: `sdcreds decrypt`
   refuses it on every machine unless `--allow-null` is given (systemd instead
   consults the TPM2 and SecureBoot state; that library policy,

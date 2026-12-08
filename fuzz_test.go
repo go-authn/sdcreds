@@ -51,6 +51,35 @@ func FuzzParse(f *testing.F) {
 	})
 }
 
+// FuzzParseTPM2 drives the TPM2 header parser: whatever the sizes say, an
+// accepted header's slices lie inside the blob and the bounds hold.
+func FuzzParseTPM2(f *testing.F) {
+	policy := make([]byte, 32)
+	f.Add(tpm2Cred(idTPM2, 0x81, 0x000B, 1, []byte("blob"), policy, nil))
+	f.Add(tpm2Cred(idTPM2Pinned, 0, 0x000C, 0x23, []byte("blob"), policy, []byte("srk")))
+	f.Add(tpm2Cred(idTPM2PubKey, 1, 0x000B, 1, []byte("blob"), policy, nil))
+	f.Fuzz(func(t *testing.T, blob []byte) {
+		h, err := sdcreds.Parse(blob)
+		if err != nil {
+			if h != nil {
+				t.Fatal("header returned with an error")
+			}
+			return
+		}
+		p := h.TPM2
+		if !h.ID.UsesTPM2() {
+			if p != nil {
+				t.Fatal("TPM2 parameters on a non-TPM2 credential")
+			}
+			return
+		}
+		if p == nil || p.PCRMask > 1<<24-1 || len(p.Blob) > sdcreds.FieldMax || len(p.PolicyHash) > sdcreds.FieldMax ||
+			len(p.PinnedSRK) > sdcreds.FieldMax || (p.PinnedSRK != nil) != h.ID.PinnedSRK() || h.AADLen() > len(blob) {
+			t.Fatalf("bad TPM2 header %+v for %d bytes", p, len(blob))
+		}
+	})
+}
+
 func FuzzDecrypt(f *testing.F) {
 	seeds(f, false)
 	key := sdcreds.StaticHostKey(secret4k)

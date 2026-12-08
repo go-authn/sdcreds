@@ -26,11 +26,20 @@ var (
 	ErrTooLarge = errors.New("sdcreds: input too large")
 	// ErrInvalid is an invalid argument (EINVAL): bad name, timestamps out of order, no key.
 	ErrInvalid = errors.New("sdcreds: invalid argument")
+	// ErrTPM2Unavailable is a TPM2 credential opened without a TPM2Unsealer
+	// (DecryptOptions.TPM2), or an unsealer that cannot reach a TPM.
+	ErrTPM2Unavailable = errors.New("sdcreds: the credential needs a TPM2 and none is configured")
+	// ErrPCRChanged is a TPM2 policy that no longer matches the PCR state the
+	// credential was sealed against: re-seal it (EPERM family, cu.c:1541).
+	ErrPCRChanged = errors.New("sdcreds: TPM policy does not match current system state; PCR state changed since sealing, re-seal the credential")
+	// ErrTPM2Key is a TPM that refuses to unseal the key: it most likely does
+	// not belong to this TPM (EREMOTE, cu.c:1535).
+	ErrTPM2Key = errors.New("sdcreds: TPM key integrity check failed, the key most likely does not belong to this TPM")
 )
 
 // UnsupportedModeError reports a key type this version cannot handle. Known is
-// true for the TPM2 and public-key types systemd defines (phases 2 and 3) and
-// false for an unrecognised id (EOPNOTSUPP, cu.c:1382).
+// true for the TPM2 and public-key types systemd defines and false for an
+// unrecognised id (EOPNOTSUPP, cu.c:1382).
 type UnsupportedModeError struct {
 	ID     KeyID
 	Known  bool
@@ -43,7 +52,7 @@ func (e *UnsupportedModeError) Error() string {
 	case e.Reason != "":
 		return "sdcreds: unsupported credential: " + e.Reason
 	case e.Known:
-		return fmt.Sprintf("sdcreds: credential mode %q (id %s) needs a TPM2 and is not supported yet", e.Mode, e.ID)
+		return fmt.Sprintf("sdcreds: credential mode %q (id %s) is not supported yet", e.Mode, e.ID)
 	default:
 		return fmt.Sprintf("sdcreds: unknown encryption format, or corrupted data (id %s)", e.ID)
 	}

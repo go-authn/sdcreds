@@ -316,10 +316,38 @@ func TestUnsupportedModes(t *testing.T) {
 	for _, args := range [][]string{
 		{"encrypt", "--with-key=tpm2"}, {"encrypt", "--with-key=host+tpm2"}, {"encrypt", "--with-key=bogus"},
 		{"encrypt", "-T"}, {"encrypt", "--tpm2-device=auto"}, {"encrypt", "--tpm2-pcrs=7"},
-		{"decrypt", "-T"}, {"decrypt", "--tpm2-device=auto"},
+		{"decrypt", "-T"}, {"decrypt", "--tpm2-pcrs=7"}, {"decrypt", "--tpm2-signature=x"},
+		{"decrypt", "--tpm2-public-key=x"}, {"decrypt", "--tpm2-seal-key-handle=0x81000001"},
 	} {
 		if _, _, err := run(t, "x", args...); !errors.As(err, &unsup) {
 			t.Errorf("%v: %v", args, err)
+		}
+	}
+	// The reason names the verb: decrypt points at the later phase or says
+	// the flag is needless, encrypt says that sealing goes through systemd-creds.
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"decrypt", "--tpm2"}, "not needed to decrypt"},
+		{[]string{"encrypt", "--tpm2"}, "sealing to the TPM2 is not supported"},
+		{[]string{"decrypt", "--tpm2-pcrs=7"}, "later phase"},
+		{[]string{"encrypt", "--tpm2-pcrs=7"}, "sealing to the TPM2 is not supported"},
+	} {
+		_, _, err := run(t, "x", c.args...)
+		if !errors.As(err, &unsup) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: got %v, want a reason containing %q", c.args, err, c.want)
+		}
+		if c.args[0] == "decrypt" && strings.Contains(err.Error(), "sealing") {
+			t.Errorf("%v: decrypt reports sealing: %v", c.args, err)
+		}
+	}
+	// decrypt accepts --tpm2-device: the input is refused as malformed,
+	// never as an unsupported mode.
+	for _, dev := range []string{"auto", "/dev/tpmrm0", "swtpm:host=127.0.0.1,port=1"} {
+		_, _, err := run(t, "x", "decrypt", "--tpm2-device="+dev)
+		if err == nil || errors.As(err, &unsup) {
+			t.Errorf("--tpm2-device=%s: %v", dev, err)
 		}
 	}
 	// A credential for a TPM is reported, not guessed at.
