@@ -147,14 +147,17 @@ func pinnedPrimary(t *tpm2.TPM, srk []byte) (handle uint32, public []byte, err e
 	if err != nil || !bytes.Equal(wantName, name) {
 		return 0, nil, sdcreds.ErrFormat
 	}
-	public, gotName, _, err := t.ReadPublic(handle)
+	_, gotName, _, err := t.ReadPublic(handle)
 	if err != nil {
 		return 0, nil, classify(err)
 	}
 	if !bytes.Equal(gotName, name) {
 		return 0, nil, sdcreds.ErrTPM2Key
 	}
-	return handle, public, nil
+	// The session is salted to spub, whose Name was checked against the
+	// pinned Name above, never to a public area the TPM (or a link to it)
+	// returned: the Name alone does not authenticate that area.
+	return handle, spub, nil
 }
 
 // rcIntegrity is TPM_RC_INTEGRITY, a format-one code: the object was not

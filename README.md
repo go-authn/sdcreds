@@ -7,8 +7,11 @@ that gives an s6-supervised service the same `$CREDENTIALS_DIRECTORY` that
 
 Supported keys: **null**, **host** (`/var/lib/systemd/credential.secret`) and
 **host-scoped** (`--uid`/`--user`), and, to **decrypt** only, TPM2 (see below).
-PIN, public-key and pcrlock credentials are recognised and refused with
-`*UnsupportedModeError`; nothing is guessed.
+TPM2 modes that need a PIN, a public-key policy or pcrlock are refused with
+`*UnsupportedModeError` (the flags are refused by the CLI; a public-key
+credential is recognised by its key id); nothing is guessed. A sealed blob
+carrying an encrypted seed (an imported object, which `systemd-creds encrypt`
+does not produce) is refused with a format error.
 
 ## TPM2 credentials
 

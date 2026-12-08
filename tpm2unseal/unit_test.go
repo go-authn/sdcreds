@@ -183,6 +183,15 @@ func TestPinnedPrimaryChecks(t *testing.T) {
 	if err != nil || h != 0x81000001 || !bytes.Equal(pub, spubOK) {
 		t.Errorf("the named object: %#x %x %v", h, pub, err)
 	}
+	// The Name does not authenticate the public area the TPM returns: a
+	// responder may answer the pinned Name with a key of its own. The session
+	// must still be salted to the credential's own public area.
+	evil := []byte{0, 1, 0, 0x0B, 9, 9, 9, 9}
+	st = &scriptTPM{replies: [][]byte{rpReply(evil, name)}}
+	_, pub, err = pinnedPrimary(tpm2.New(st), srk)
+	if err != nil || !bytes.Equal(pub, spubOK) || bytes.Equal(pub, evil) {
+		t.Errorf("a public area chosen by the TPM was used: %x %v", pub, err)
+	}
 }
 
 // The first failing TPM command ends the unseal: nothing is sent after it.
