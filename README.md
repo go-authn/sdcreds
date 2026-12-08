@@ -11,7 +11,7 @@ TPM2 modes that need a PIN, a public-key policy or pcrlock are refused with
 `*UnsupportedModeError` (the flags are refused by the CLI; a public-key
 credential is recognised by its key id); nothing is guessed. A sealed blob
 carrying an encrypted seed (an imported object, which `systemd-creds encrypt`
-does not produce) is refused with a format error.
+does not produce) is refused with `*UnsupportedModeError` too.
 
 ## TPM2 credentials
 
