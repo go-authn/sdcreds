@@ -25,6 +25,8 @@
 * PIN credentials (`PolicyAuthValue`).
 * `tpm2+public-key` (`PolicyAuthorize`).
 * pcrlock (`PolicyAuthorizeNV`).
+* A sealed blob carrying an encrypted seed (an imported object; `systemd-creds
+  encrypt` does not produce one).
 * Sealing to a TPM2: `sdcreds encrypt` refuses it; seal with `systemd-creds`.
 
 ### Changed
