@@ -67,10 +67,10 @@ func (u *Unsealer) Unseal(p *sdcreds.TPM2Params) ([]byte, error) {
 // credentials never carry one.
 func splitBlob(blob []byte) (priv, pub []byte, err error) {
 	priv, rest, err := common.UnmarshalTPM2B(blob)
-	if err != nil {
-		return nil, nil, sdcreds.ErrFormat
+	if err == nil {
+		// One check for both reads: a failed read returns no rest.
+		pub, rest, err = common.UnmarshalTPM2B(rest)
 	}
-	pub, rest, err = common.UnmarshalTPM2B(rest)
 	if err != nil {
 		return nil, nil, sdcreds.ErrFormat
 	}

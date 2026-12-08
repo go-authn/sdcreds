@@ -113,7 +113,8 @@ func TestParseTPM2Refusals(t *testing.T) {
 		{"pinned size larger than what remains", pinned(4096)},
 	}
 	for _, c := range cases {
-		if _, err := sdcreds.Parse(c.b); !errors.Is(err, sdcreds.ErrFormat) {
+		err := noPanic(t, c.name, func() error { _, err := sdcreds.Parse(c.b); return err })
+		if !errors.Is(err, sdcreds.ErrFormat) {
 			t.Errorf("%s: got %v, want ErrFormat", c.name, err)
 		}
 	}
@@ -127,7 +128,8 @@ func TestParseTPM2Truncations(t *testing.T) {
 		tpm2Cred(idTPM2Pinned, 1, 0x000B, 1, []byte("blob"), policy, []byte("srk")),
 	} {
 		for n := 0; n < len(b); n++ {
-			if _, err := sdcreds.Parse(b[:n]); err == nil {
+			err := noPanic(t, "truncation", func() error { _, err := sdcreds.Parse(b[:n]); return err })
+			if err == nil {
 				t.Fatalf("a credential truncated to %d of %d bytes parsed", n, len(b))
 			}
 		}
@@ -142,6 +144,76 @@ func TestParsePublicKeyModesAreLaterPhase(t *testing.T) {
 	}
 	if !ue.ID.UsesPublicKey() {
 		t.Fatal("UsesPublicKey")
+	}
+}
+
+// noPanic runs f and reports a panic as an assertion failure, so a guard that
+// is removed fails by what it should have returned, not by a crash.
+func noPanic(t *testing.T, what string, f func() error) error {
+	t.Helper()
+	var err error
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s: panicked instead of refusing: %v", what, r)
+		}
+	}()
+	err = f()
+	return err
+}
+
+// The field bound is asserted with the bytes really present: a size over
+// FieldMax is refused even when the buffer holds it, one at the bound parses.
+func TestParseTPM2FieldBoundBothSides(t *testing.T) {
+	big := func(n int) []byte { return make([]byte, n) }
+	pol := make([]byte, 32)
+	cases := []struct {
+		name string
+		b    []byte
+		ok   bool
+	}{
+		{"blob at the bound", tpm2Cred(idTPM2, 1, 0x000B, 1, big(sdcreds.FieldMax), pol, nil), true},
+		{"blob over the bound", tpm2Cred(idTPM2, 1, 0x000B, 1, big(sdcreds.FieldMax+1), pol, nil), false},
+		{"policy at the bound", tpm2Cred(idTPM2, 1, 0x000B, 1, []byte("b"), big(sdcreds.FieldMax), nil), true},
+		{"policy over the bound", tpm2Cred(idTPM2, 1, 0x000B, 1, []byte("b"), big(sdcreds.FieldMax+1), nil), false},
+		{"srk at the bound", tpm2Cred(idTPM2Pinned, 1, 0x000B, 1, []byte("b"), pol, big(sdcreds.FieldMax)), true},
+		{"srk over the bound", tpm2Cred(idTPM2Pinned, 1, 0x000B, 1, []byte("b"), pol, big(sdcreds.FieldMax+1)), false},
+	}
+	for _, c := range cases {
+		err := noPanic(t, c.name, func() error { _, err := sdcreds.Parse(c.b); return err })
+		if c.ok && err != nil {
+			t.Errorf("%s: refused: %v", c.name, err)
+		}
+		if !c.ok && !errors.Is(err, sdcreds.ErrFormat) {
+			t.Errorf("%s: got %v, want ErrFormat", c.name, err)
+		}
+	}
+}
+
+// Sizes that fit FieldMax but not the buffer are refused by assertion, for
+// every cut of a good credential, without a panic.
+func TestParseTPM2TruncationsDoNotPanic(t *testing.T) {
+	policy := make([]byte, 32)
+	for _, b := range [][]byte{
+		tpm2Cred(idTPM2, 1, 0x000B, 1, []byte("blob"), policy, nil),
+		tpm2Cred(idTPM2Pinned, 1, 0x000B, 1, []byte("blob"), policy, []byte("srk")),
+	} {
+		for n := 0; n < len(b); n++ {
+			err := noPanic(t, "truncation", func() error { _, err := sdcreds.Parse(b[:n]); return err })
+			if err == nil {
+				t.Fatalf("a credential cut to %d of %d bytes parsed", n, len(b))
+			}
+		}
+	}
+}
+
+func TestDecryptTPM2WithoutUnsealerDoesNotPanic(t *testing.T) {
+	cred := tpm2Cred(idTPM2, 0x81, 0x000B, 1, []byte("blob"), make([]byte, 32), nil)
+	err := noPanic(t, "nil unsealer", func() error {
+		_, _, err := sdcreds.Decrypt(cred, sdcreds.DecryptOptions{})
+		return err
+	})
+	if !errors.Is(err, sdcreds.ErrTPM2Unavailable) {
+		t.Fatalf("got %v", err)
 	}
 }
 
