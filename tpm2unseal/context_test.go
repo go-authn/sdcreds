@@ -1,10 +1,13 @@
 package tpm2unseal
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +20,7 @@ import (
 type hangTPM struct {
 	r      *os.File
 	sent   chan struct{}
-	closes int
+	closes atomic.Int32
 }
 
 func newHangTPM(t *testing.T) *hangTPM {
@@ -36,7 +39,75 @@ func (h *hangTPM) Send([]byte) ([]byte, error) {
 	return nil, err
 }
 
-func (h *hangTPM) Close() error { h.closes++; return h.r.Close() }
+func (h *hangTPM) Close() error { h.closes.Add(1); return h.r.Close() }
+
+// recTPM records the commands that reach it.
+type recTPM struct{ got [][]byte }
+
+func (r *recTPM) Send(c []byte) ([]byte, error) { r.got = append(r.got, c); return []byte("ok"), nil }
+func (r *recTPM) Close() error                  { return nil }
+
+// Once ctx is done only FlushContext reaches the TPM, so a cancelled unseal
+// stops asking yet releases what it holds.
+func TestCtxTransportAfterCancelLetsOnlyFlushThrough(t *testing.T) {
+	cmd := func(cc uint32) []byte {
+		return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint16(nil, 0x8001), 14), cc)
+	}
+	rec := &recTPM{}
+	ctx, cancel := context.WithCancel(context.Background())
+	tr := ctxTransport{rec, ctx}
+	if _, err := tr.Send(cmd(0x153)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := tr.Send(cmd(0x153)); !errors.Is(err, context.Canceled) {
+		t.Errorf("a command after cancel: %v", err)
+	}
+	if _, err := tr.Send([]byte{1, 2}); !errors.Is(err, context.Canceled) {
+		t.Errorf("a short command after cancel: %v", err)
+	}
+	if _, err := tr.Send(cmd(tpmCCFlushContext)); err != nil {
+		t.Errorf("flush after cancel: %v", err)
+	}
+	if len(rec.got) != 2 {
+		t.Errorf("%d commands reached the TPM, want 2 (the first and the flush)", len(rec.got))
+	}
+}
+
+// A secret that arrives after the grace period is wiped, and the caller has
+// already returned.
+func TestUnsealContextWipesALateSecret(t *testing.T) {
+	old, oldG := unsealFunc, cancelGrace
+	release := make(chan struct{})
+	secret := []byte("late-secret")
+	unsealFunc = func(*tpm2.TPM, *sdcreds.TPM2Params, []byte, []byte) ([]byte, error) {
+		<-release
+		return secret, nil
+	}
+	cancelGrace = 10 * time.Millisecond
+	wiped := make(chan struct{})
+	oldW := wipeSecret
+	wipeSecret = func(b []byte) { clear(b); close(wiped) }
+	defer func() { unsealFunc, cancelGrace, wipeSecret = old, oldG, oldW }()
+	oldO := openTransport
+	openTransport = func(string) (Transport, error) { return &recTPM{}, nil }
+	defer func() { openTransport = oldO }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	blob := append(tb([]byte("a")), tb([]byte("b"))...)
+	if b, err := New("").UnsealContext(ctx, &sdcreds.TPM2Params{Blob: blob}); b != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %q, %v", b, err)
+	}
+	close(release)
+	select {
+	case <-wiped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late secret was never wiped")
+	}
+	if !bytes.Equal(secret, make([]byte, len(secret))) {
+		t.Errorf("the late secret was not wiped: %q", secret)
+	}
+}
 
 func settledGoroutines(want int) int {
 	n := 0
@@ -81,11 +152,19 @@ func TestUnsealContextClosesAStuckTransport(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("UnsealContext ignored its context")
 	}
-	if _, err := h.r.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Errorf("the descriptor is still open: %v", err)
+	// The close runs beside the return: wait for the descriptor to go.
+	var serr error
+	for i := 0; i < 200; i++ {
+		if _, serr = h.r.Stat(); serr != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if h.closes != 1 {
-		t.Errorf("transport closed %d times, want 1", h.closes)
+	if !errors.Is(serr, os.ErrClosed) {
+		t.Errorf("the descriptor is still open: %v", serr)
+	}
+	if h.closes.Load() == 0 {
+		t.Error("the transport was never closed")
 	}
 	if n := settledGoroutines(base); n > base {
 		t.Errorf("goroutines: %d after, %d before", n, base)

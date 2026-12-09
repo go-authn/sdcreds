@@ -19,7 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync"
+	"time"
 
 	"github.com/go-authn/sdcreds"
 	"github.com/go-tpm2/common"
@@ -56,15 +56,47 @@ func (u *Unsealer) Unseal(p *sdcreds.TPM2Params) ([]byte, error) {
 	return u.UnsealContext(context.Background(), p)
 }
 
-// UnsealContext is Unseal bounded by ctx. A TPM that never answers would hold
-// the call, its goroutine and the open device forever: when ctx is done the
-// transport is closed, which makes the blocked Send return, and ctx.Err() is
-// returned (any secret that arrived in the meantime is wiped). A ctx already
-// done returns its error without opening the TPM.
-//
-// The release relies on Close interrupting the pending I/O: it does for a
-// swtpm connection; for a character device it depends on the driver, but the
-// descriptor is closed either way.
+// cancelGrace is how long UnsealContext lets the unseal wind down after ctx is
+// done (a command in flight finishes, the transient handles are flushed)
+// before it closes the transport under it. A seam for the tests.
+var cancelGrace = 250 * time.Millisecond
+
+// Seams for the tests: the unseal itself, and the wipe of a secret nobody takes.
+var (
+	unsealFunc = unseal
+	wipeSecret = func(b []byte) { clear(b) }
+)
+
+// tpmCCFlushContext is TPM_CC_FlushContext (TCG TPM 2.0 Part 2, TPM_CC).
+const tpmCCFlushContext = 0x00000165
+
+// ctxTransport refuses every command but FlushContext once ctx is done, so a
+// cancelled unseal stops asking the TPM yet still releases the handles and
+// sessions it holds (closing the transport instead would strand them on a
+// device without a resource manager).
+type ctxTransport struct {
+	Transport
+	ctx context.Context
+}
+
+func (c ctxTransport) Send(cmd []byte) ([]byte, error) {
+	if err := c.ctx.Err(); err != nil &&
+		!(len(cmd) >= 10 && binary.BigEndian.Uint32(cmd[6:10]) == tpmCCFlushContext) {
+		return nil, err
+	}
+	return c.Transport.Send(cmd)
+}
+
+// UnsealContext is Unseal bounded by ctx. A ctx already done returns its error
+// without opening the TPM. When ctx is done during the unseal, no further
+// command is sent but the flushes; if the unseal has not ended cancelGrace
+// later (a TPM that never answers), the transport is closed under it and
+// ctx.Err() is returned at once, whether or not the close makes the blocked
+// call return: the call, its goroutine and the descriptor are released when
+// the device lets the pending I/O go (a swtpm connection does; a character
+// device depends on its driver, and /dev/tpmrm0 flushes the handles of a
+// closed descriptor itself, where a raw device or swtpm cannot). A secret
+// that arrives after that is wiped.
 func (u *Unsealer) UnsealContext(ctx context.Context, p *sdcreds.TPM2Params) ([]byte, error) {
 	if p == nil {
 		return nil, sdcreds.ErrInvalid
@@ -80,24 +112,41 @@ func (u *Unsealer) UnsealContext(ctx context.Context, p *sdcreds.TPM2Params) ([]
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", sdcreds.ErrTPM2Unavailable, err)
 	}
-	var once sync.Once
-	closeTr := func() { once.Do(func() { _ = tr.Close() }) }
-	defer closeTr()
-	stop := make(chan struct{})
-	watched := make(chan struct{})
+	type result struct {
+		secret []byte
+		err    error
+	}
+	done := make(chan result, 1)
+	run, wipe := unsealFunc, wipeSecret // read here: the goroutines below outlive the call
 	go func() {
-		defer close(watched)
-		select {
-		case <-ctx.Done():
-			closeTr()
-		case <-stop:
-		}
+		s, err := run(tpm2.New(ctxTransport{tr, ctx}), p, priv, pub)
+		_ = tr.Close()
+		done <- result{s, err}
 	}()
-	secret, err := unseal(tpm2.New(tr), p, priv, pub)
-	close(stop)
-	<-watched
+	select {
+	case r := <-done:
+		return finish(ctx, r.secret, r.err)
+	case <-ctx.Done():
+	}
+	timer := time.NewTimer(cancelGrace)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return finish(ctx, r.secret, r.err)
+	case <-timer.C:
+	}
+	go func() { _ = tr.Close() }() // may wait on the device; the unseal goroutine closes it again, harmlessly
+	go func() {
+		wipe((<-done).secret)
+	}()
+	return nil, ctx.Err()
+}
+
+// finish turns the end of an unseal into its result: a ctx done by then wins,
+// and the secret is wiped.
+func finish(ctx context.Context, secret []byte, err error) ([]byte, error) {
 	if cerr := ctx.Err(); cerr != nil {
-		clear(secret)
+		wipeSecret(secret)
 		return nil, cerr
 	}
 	return secret, err

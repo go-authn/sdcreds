@@ -5,10 +5,13 @@
 ### Added
 
 * `tpm2unseal.Unsealer.UnsealContext(ctx, p)`: `Unseal` bounded by a context.
-  When ctx is done the TPM transport is closed, so a TPM that never answers no
-  longer leaves a blocked goroutine and an open descriptor behind; `ctx.Err()`
-  is returned and a secret that arrived late is wiped. `Unseal` is now
-  `UnsealContext(context.Background(), p)`.
+  When ctx is done no further command is sent but the flushes of the handles
+  and sessions held; if the unseal has not ended 250 ms later (a TPM that never
+  answers) the transport is closed under it and `ctx.Err()` is returned at
+  once, a secret that arrives late being wiped. The blocked call is released
+  when the device lets the pending I/O go (swtpm does; a character device
+  depends on its driver; `/dev/tpmrm0` flushes a closed descriptor's handles
+  itself). `Unseal` is now `UnsealContext(context.Background(), p)`.
 
 ## v0.5.0 (unreleased)
 
