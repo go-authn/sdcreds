@@ -61,6 +61,11 @@ func (u *Unsealer) Unseal(p *sdcreds.TPM2Params) ([]byte, error) {
 // before it closes the transport under it. A seam for the tests.
 var cancelGrace = 250 * time.Millisecond
 
+// closeBound is how long the unseal goroutine of a returned call is left to
+// end by itself (a slow TPM answers, the flushes go out) before the transport
+// is closed under it. A seam for the tests.
+var closeBound = 60 * time.Second
+
 // Seams for the tests: the unseal itself, and the wipe of a secret nobody takes.
 var (
 	unsealFunc = unseal
@@ -90,9 +95,10 @@ func (c ctxTransport) Send(cmd []byte) ([]byte, error) {
 // UnsealContext is Unseal bounded by ctx. A ctx already done returns its error
 // without opening the TPM. When ctx is done during the unseal, no further
 // command is sent but the flushes; if the unseal has not ended cancelGrace
-// later (a TPM that never answers), the transport is closed under it and
-// ctx.Err() is returned at once, whether or not the close makes the blocked
-// call return: the call, its goroutine and the descriptor are released when
+// later, ctx.Err() is returned and the unseal is left to end by itself (a slow
+// command answers, the flushes go out). A TPM still silent after closeBound
+// has its transport closed under it, whether or not the close makes the
+// blocked call return: the call, its goroutine and the descriptor are released when
 // the device lets the pending I/O go (a swtpm connection does; a character
 // device depends on its driver, and /dev/tpmrm0 flushes the handles of a
 // closed descriptor itself, where a raw device or swtpm cannot). A secret
@@ -119,9 +125,16 @@ func (u *Unsealer) UnsealContext(ctx context.Context, p *sdcreds.TPM2Params) ([]
 	done := make(chan result, 1)
 	run, wipe := unsealFunc, wipeSecret // read here: the goroutines below outlive the call
 	go func() {
-		s, err := run(tpm2.New(ctxTransport{tr, ctx}), p, priv, pub)
-		_ = tr.Close()
-		done <- result{s, err}
+		var s []byte
+		var err error
+		defer func() {
+			if r := recover(); r != nil { // a panic here must not escape the caller's recover
+				s, err = nil, fmt.Errorf("tpm2unseal: panic: %v", r)
+			}
+			_ = tr.Close()
+			done <- result{s, err}
+		}()
+		s, err = run(tpm2.New(ctxTransport{tr, ctx}), p, priv, pub)
 	}()
 	select {
 	case r := <-done:
@@ -135,9 +148,20 @@ func (u *Unsealer) UnsealContext(ctx context.Context, p *sdcreds.TPM2Params) ([]
 		return finish(ctx, r.secret, r.err)
 	case <-timer.C:
 	}
-	go func() { _ = tr.Close() }() // may wait on the device; the unseal goroutine closes it again, harmlessly
+	// The call returns now, but the unseal goroutine is left to finish: a slow
+	// command answers, ctxTransport refuses the next one, and the deferred
+	// flushes go out. Only a TPM silent for closeBound is closed under it.
+	bound := closeBound
 	go func() {
-		wipe((<-done).secret)
+		t := time.NewTimer(bound)
+		defer t.Stop()
+		select {
+		case r := <-done:
+			wipe(r.secret)
+		case <-t.C:
+			_ = tr.Close() // may wait on the device; the unseal goroutine closes it again, harmlessly
+			wipe((<-done).secret)
+		}
 	}()
 	return nil, ctx.Err()
 }

@@ -74,6 +74,58 @@ func TestCtxTransportAfterCancelLetsOnlyFlushThrough(t *testing.T) {
 	}
 }
 
+// closeTPM counts its closes.
+type closeTPM struct{ closes atomic.Int32 }
+
+func (c *closeTPM) Send([]byte) ([]byte, error) { return nil, nil }
+func (c *closeTPM) Close() error                { c.closes.Add(1); return nil }
+
+// A unseal that outlasts the grace period is not closed under before
+// closeBound, so its deferred flushes can still go out when the TPM answers;
+// the transport is closed once it ends.
+func TestUnsealContextSlowCommandIsNotClosedUnder(t *testing.T) {
+	c := &closeTPM{}
+	release, started := make(chan struct{}), make(chan struct{})
+	oldU, oldG, oldO := unsealFunc, cancelGrace, openTransport
+	unsealFunc = func(*tpm2.TPM, *sdcreds.TPM2Params, []byte, []byte) ([]byte, error) {
+		close(started)
+		<-release
+		return []byte("secret"), nil
+	}
+	cancelGrace = 10 * time.Millisecond
+	openTransport = func(string) (Transport, error) { return c, nil }
+	defer func() { unsealFunc, cancelGrace, openTransport = oldU, oldG, oldO }()
+	blob := append(tb([]byte("a")), tb([]byte("b"))...)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	if _, err := New("").UnsealContext(ctx, &sdcreds.TPM2Params{Blob: blob}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := c.closes.Load(); n != 0 {
+		t.Fatalf("the transport was closed %d time(s) under a live unseal", n)
+	}
+	close(release)
+	for i := 0; i < 200 && c.closes.Load() == 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.closes.Load() == 0 {
+		t.Error("the transport was never closed once the unseal ended")
+	}
+}
+
+// A panic in the unseal comes back as an error, not a crash of the process.
+func TestUnsealContextPanicBecomesAnError(t *testing.T) {
+	oldU, oldO := unsealFunc, openTransport
+	unsealFunc = func(*tpm2.TPM, *sdcreds.TPM2Params, []byte, []byte) ([]byte, error) { panic("boom") }
+	openTransport = func(string) (Transport, error) { return &recTPM{}, nil }
+	defer func() { unsealFunc, openTransport = oldU, oldO }()
+	blob := append(tb([]byte("a")), tb([]byte("b"))...)
+	if _, err := New("").UnsealContext(context.Background(), &sdcreds.TPM2Params{Blob: blob}); err == nil {
+		t.Fatal("no error")
+	}
+}
+
 // A secret that comes back within the grace period of a cancel is refused and
 // wiped; one that comes back with ctx alive is returned.
 func TestUnsealContextFinish(t *testing.T) {
@@ -156,9 +208,10 @@ func settledGoroutines(want int) int {
 // no goroutine is left behind.
 func TestUnsealContextClosesAStuckTransport(t *testing.T) {
 	h := newHangTPM(t)
-	old := openTransport
+	old, oldB := openTransport, closeBound
 	openTransport = func(string) (Transport, error) { return h, nil }
-	defer func() { openTransport = old }()
+	closeBound = 50 * time.Millisecond
+	defer func() { openTransport, closeBound = old, oldB }()
 	blob := append(tb([]byte("a")), tb([]byte("b"))...)
 	base := runtime.NumGoroutine()
 
