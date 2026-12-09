@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0 (unreleased)
+
+### Added
+
+* `tpm2unseal.Unsealer.UnsealContext(ctx, p)`: `Unseal` bounded by a context.
+  When ctx is done the TPM transport is closed, so a TPM that never answers no
+  longer leaves a blocked goroutine and an open descriptor behind; `ctx.Err()`
+  is returned and a secret that arrived late is wiped. `Unseal` is now
+  `UnsealContext(context.Background(), p)`.
+
 ## v0.5.0 (unreleased)
 
 ### Added

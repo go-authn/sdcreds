@@ -15,9 +15,11 @@ package tpm2unseal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/go-authn/sdcreds"
 	"github.com/go-tpm2/common"
@@ -45,21 +47,60 @@ const (
 	lastPersistent  = 0x81FFFFFF
 )
 
-// Unseal implements sdcreds.TPM2Unsealer.
+// openTransport opens the TPM; a seam for the tests.
+var openTransport = Open
+
+// Unseal implements sdcreds.TPM2Unsealer. It is UnsealContext with a context
+// that is never done.
 func (u *Unsealer) Unseal(p *sdcreds.TPM2Params) ([]byte, error) {
+	return u.UnsealContext(context.Background(), p)
+}
+
+// UnsealContext is Unseal bounded by ctx. A TPM that never answers would hold
+// the call, its goroutine and the open device forever: when ctx is done the
+// transport is closed, which makes the blocked Send return, and ctx.Err() is
+// returned (any secret that arrived in the meantime is wiped). A ctx already
+// done returns its error without opening the TPM.
+//
+// The release relies on Close interrupting the pending I/O: it does for a
+// swtpm connection; for a character device it depends on the driver, but the
+// descriptor is closed either way.
+func (u *Unsealer) UnsealContext(ctx context.Context, p *sdcreds.TPM2Params) ([]byte, error) {
 	if p == nil {
 		return nil, sdcreds.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	priv, pub, err := splitBlob(p.Blob)
 	if err != nil {
 		return nil, err
 	}
-	tr, err := Open(u.Device)
+	tr, err := openTransport(u.Device)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", sdcreds.ErrTPM2Unavailable, err)
 	}
-	defer tr.Close()
-	return unseal(tpm2.New(tr), p, priv, pub)
+	var once sync.Once
+	closeTr := func() { once.Do(func() { _ = tr.Close() }) }
+	defer closeTr()
+	stop := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-ctx.Done():
+			closeTr()
+		case <-stop:
+		}
+	}()
+	secret, err := unseal(tpm2.New(tr), p, priv, pub)
+	close(stop)
+	<-watched
+	if cerr := ctx.Err(); cerr != nil {
+		clear(secret)
+		return nil, cerr
+	}
+	return secret, err
 }
 
 // splitBlob reads the sealed object: TPM2B_PRIVATE then TPM2B_PUBLIC. A
