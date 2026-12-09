@@ -74,6 +74,37 @@ func TestCtxTransportAfterCancelLetsOnlyFlushThrough(t *testing.T) {
 	}
 }
 
+// A secret that comes back within the grace period of a cancel is refused and
+// wiped; one that comes back with ctx alive is returned.
+func TestUnsealContextFinish(t *testing.T) {
+	old, oldO := unsealFunc, openTransport
+	openTransport = func(string) (Transport, error) { return &recTPM{}, nil }
+	defer func() { unsealFunc, openTransport = old, oldO }()
+	blob := append(tb([]byte("a")), tb([]byte("b"))...)
+	secret := []byte("s3cret")
+	cancelled := false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	unsealFunc = func(*tpm2.TPM, *sdcreds.TPM2Params, []byte, []byte) ([]byte, error) {
+		if cancelled {
+			cancel()
+		}
+		return secret, nil
+	}
+	b, err := New("").UnsealContext(ctx, &sdcreds.TPM2Params{Blob: blob})
+	if err != nil || string(b) != "s3cret" {
+		t.Fatalf("alive: got %q, %v", b, err)
+	}
+	cancelled = true
+	b, err = New("").UnsealContext(ctx, &sdcreds.TPM2Params{Blob: blob})
+	if b != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: got %q, %v", b, err)
+	}
+	if !bytes.Equal(secret, make([]byte, len(secret))) {
+		t.Errorf("the refused secret was not wiped: %q", secret)
+	}
+}
+
 // A secret that arrives after the grace period is wiped, and the caller has
 // already returned.
 func TestUnsealContextWipesALateSecret(t *testing.T) {
