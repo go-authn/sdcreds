@@ -114,6 +114,18 @@ func TestUnsealContextSlowCommandIsNotClosedUnder(t *testing.T) {
 	}
 }
 
+// A TPM that cannot be opened is ErrTPM2Unavailable.
+func TestUnsealContextOpenFailure(t *testing.T) {
+	old := openTransport
+	openTransport = func(string) (Transport, error) { return nil, errors.New("no device") }
+	defer func() { openTransport = old }()
+	blob := append(tb([]byte("a")), tb([]byte("b"))...)
+	_, err := New("").UnsealContext(context.Background(), &sdcreds.TPM2Params{Blob: blob})
+	if !errors.Is(err, sdcreds.ErrTPM2Unavailable) {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // A panic in the unseal comes back as an error, not a crash of the process.
 func TestUnsealContextPanicBecomesAnError(t *testing.T) {
 	oldU, oldO := unsealFunc, openTransport
