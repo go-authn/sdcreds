@@ -15,7 +15,7 @@
   depends on its driver; `/dev/tpmrm0` flushes a closed descriptor's handles
   itself). `Unseal` is now `UnsealContext(context.Background(), p)`.
 
-## v0.5.0 (unreleased)
+## v0.5.0
 
 ### Added
 

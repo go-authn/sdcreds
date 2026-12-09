@@ -58,7 +58,8 @@ func (u *Unsealer) Unseal(p *sdcreds.TPM2Params) ([]byte, error) {
 
 // cancelGrace is how long UnsealContext lets the unseal wind down after ctx is
 // done (a command in flight finishes, the transient handles are flushed)
-// before it closes the transport under it. A seam for the tests.
+// before it returns ctx.Err() and leaves the unseal to end by itself. A seam
+// for the tests.
 var cancelGrace = 250 * time.Millisecond
 
 // closeBound is how long the unseal goroutine of a returned call is left to
@@ -102,7 +103,10 @@ func (c ctxTransport) Send(cmd []byte) ([]byte, error) {
 // the device lets the pending I/O go (a swtpm connection does; a character
 // device depends on its driver, and /dev/tpmrm0 flushes the handles of a
 // closed descriptor itself, where a raw device or swtpm cannot). A secret
-// that arrives after that is wiped.
+// that arrives after that is wiped. An abandoned call holds a descriptor and
+// two goroutines until the TPM answers or closeBound passes, so callers should
+// bound their concurrency; on a raw /dev/tpm0 (one open at a time) a retry in
+// that window fails as ErrTPM2Unavailable.
 func (u *Unsealer) UnsealContext(ctx context.Context, p *sdcreds.TPM2Params) ([]byte, error) {
 	if p == nil {
 		return nil, sdcreds.ErrInvalid
