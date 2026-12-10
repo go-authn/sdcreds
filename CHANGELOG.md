@@ -1,6 +1,21 @@
 # Changelog
 
-## v0.5.0 (unreleased)
+## v0.6.0 (unreleased)
+
+### Added
+
+* `tpm2unseal.Unsealer.UnsealContext(ctx, p)`: `Unseal` bounded by a context.
+  When ctx is done no further command is sent but the flushes of the handles
+  and sessions held; `ctx.Err()` is returned within 250 ms, the unseal being
+  left to end by itself (a slow command answers, the flushes go out) and a
+  secret that arrives late being wiped. A TPM silent for 60 s has its
+  transport closed under it. A panic in the unseal is returned as an error.
+  The blocked call is released
+  when the device lets the pending I/O go (swtpm does; a character device
+  depends on its driver; `/dev/tpmrm0` flushes a closed descriptor's handles
+  itself). `Unseal` is now `UnsealContext(context.Background(), p)`.
+
+## v0.5.0
 
 ### Added
 
