@@ -3,7 +3,7 @@
 # Used to generate the committed vectors (internal/genvectors) and to run the
 # interop tests in both directions in CI. No systemd package is installed: the
 # binary under test is the one built here from the tag.
-FROM golang:1.27.4 AS base
+FROM golang:1.27.5 AS base
 
 ARG SYSTEMD_TAG=v262.2
 # The commit the tag must resolve to: a moved or re-created tag fails the build.
